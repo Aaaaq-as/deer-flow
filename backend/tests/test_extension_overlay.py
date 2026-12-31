@@ -974,3 +974,38 @@ def test_provider_upgrade_ignores_unchanged_dependency_failures(overlay_env, tmp
     packages["demo-dep"]["version"] = "2.1"
     manager.upgrade("deerflow-extension-demo", yes=True)
     assert _manifest(overlay_env)["extensions"][0]["dependencies"] == {"demo-dep": "2.1"}
+
+
+def test_read_entry_point_preserves_case_and_ignores_default_section(tmp_path):
+    dist_info = tmp_path / "demo_ext-1.0.0.dist-info"
+    dist_info.mkdir()
+    (dist_info / "entry_points.txt").write_text(
+        "[DEFAULT]\nnote = 100%safe\nversion = 1\n\n[deerflow.extensions]\nMyExt = demo_ext:install\n",
+        encoding="utf-8",
+    )
+    assert overlay._read_entry_point(dist_info) == ("MyExt", "demo_ext:install")
+
+
+def test_install_detects_case_sensitive_entry_point_conflict_with_config(overlay_env, tmp_path, monkeypatch):
+    project, config_path = _write_project(tmp_path)
+    config_path.write_text(
+        "plugins:\n  - name: MyExt\n    use: other_ext:install\n    enabled: true\n",
+        encoding="utf-8",
+    )
+    packages = _default_packages()
+    packages["deerflow-extension-demo"]["entry"] = ("MyExt", "deerflow_extension_demo:install")
+    monkeypatch.setattr(overlay, "_run_uv", _installer(packages, []))
+    manager = ExtensionManager(project)
+    with pytest.raises(ValueError, match="MyExt"):
+        manager.install("deerflow-extension-demo", yes=True)
+
+
+def test_list_configured_in_overlay_mode_works_without_config_yaml(overlay_env, tmp_path, monkeypatch):
+    project, config_path = _write_project(tmp_path)
+    packages = _default_packages()
+    monkeypatch.setattr(overlay, "_run_uv", _installer(packages, []))
+    config_path.unlink()
+    manager = ExtensionManager(project)
+    manager.install("deerflow-extension-demo", yes=True)
+    configured = manager.list_configured()
+    assert [item.name for item in configured] == ["demo"]

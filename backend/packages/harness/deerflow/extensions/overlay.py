@@ -38,7 +38,6 @@ only and has no online write API. The CLI is the only writer.
 
 from __future__ import annotations
 
-import configparser
 import csv
 import email.parser
 import getpass
@@ -341,14 +340,14 @@ def _read_entry_point(dist_info: Path) -> tuple[str, str]:
     entry_points_file = dist_info / "entry_points.txt"
     if not entry_points_file.is_file():
         raise ValueError("extension declares no entry point")
-    parser = configparser.ConfigParser()
-    parser.read(entry_points_file, encoding="utf-8")
-    if not parser.has_section(_ENTRY_POINT_GROUP):
+    # Match importlib.metadata semantics (preserve entry-point name case, keep
+    # [DEFAULT] separate, and avoid ConfigParser percent-interpolation errors).
+    items = [ep for ep in importlib.metadata.PathDistribution(dist_info).entry_points if ep.group == _ENTRY_POINT_GROUP]
+    if not items:
         raise ValueError("extension declares no entry point")
-    items = list(parser.items(_ENTRY_POINT_GROUP))
     if len(items) != 1:
         raise ValueError("extension must declare exactly one entry point")
-    name, use = items[0]
+    name, use = items[0].name, items[0].value
     _validate_entry_point(name, use)
     return name, use
 

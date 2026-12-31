@@ -532,7 +532,7 @@ class ExtensionManager:
         """Return configured extensions in their deterministic load order."""
         from deerflow.extensions.loader import ExtensionSpec
 
-        _, plugins = self._read_plugins()
+        plugins = self._read_plugins()[1] if (self.config_path.is_file() or not _overlay_extension_enabled()) else []
         configured: list[ConfiguredExtension] = []
         for plugin in plugins:
             spec = ExtensionSpec.model_validate(plugin)
