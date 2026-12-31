@@ -8,6 +8,7 @@ fallback, camelCase keys, and several edge-cases.
 
 from __future__ import annotations
 
+import pytest
 from langchain_core.messages import AIMessage, AIMessageChunk, ChatMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
@@ -1642,3 +1643,195 @@ def test_token_budget_hard_stop_preserves_unsigned_invalid_call_positions():
         assert "extra_content" not in out_tcs[0]
         assert "thought_signature" not in out_tcs[0]
         assert out_tcs[1]["extra_content"] == {"google": {"thought_signature": "sig_second_invalid"}}
+
+
+@pytest.mark.parametrize("bad_args", ["]bad", "[1, 2]", "123", '"hello"'])
+def test_duplicate_id_invalid_then_valid_empty_args_stream_does_not_swap_signatures(bad_args: str):
+    """Streaming invalid raw args preceding a valid empty-arg call with the same id and name must keep their own signatures."""
+    import json
+
+    import httpx
+
+    captured: list[dict] = []
+    events = [
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "dup",
+                                "type": "function",
+                                "function": {"name": "search", "arguments": bad_args},
+                                "extra_content": {"google": {"thought_signature": "sig_bad"}},
+                            },
+                            {
+                                "index": 1,
+                                "id": "dup",
+                                "type": "function",
+                                "function": {"name": "search", "arguments": ""},
+                                "extra_content": {"google": {"thought_signature": "sig_empty_ok"}},
+                            },
+                        ],
+                    },
+                }
+            ]
+        },
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+    ]
+    sse_body = "".join(f"data: {json.dumps(ev)}\n\n" for ev in events) + "data: [DONE]\n\n"
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(req.content.decode("utf-8")))
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_body)
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler))
+    try:
+        model = _make_model(http_client=client)
+        agg = None
+        for chunk in model.stream([HumanMessage(content="Search")]):
+            agg = chunk if agg is None else agg + chunk
+        assert agg is not None
+        msg = _roundtrip_checkpoint(
+            AIMessage(
+                content=agg.content,
+                tool_calls=agg.tool_calls,
+                invalid_tool_calls=agg.invalid_tool_calls,
+                additional_kwargs=agg.additional_kwargs,
+            )
+        )
+        list(model.stream([HumanMessage(content="Search"), msg, HumanMessage(content="Continue")]))
+    finally:
+        client.close()
+
+    out_tcs = captured[1]["messages"][1]["tool_calls"]
+    assert len(out_tcs) == 2
+    assert out_tcs[0]["function"]["arguments"] == "{}"
+    assert out_tcs[0]["extra_content"] == {"google": {"thought_signature": "sig_empty_ok"}}
+    assert out_tcs[1]["function"]["arguments"] == bad_args
+    assert out_tcs[1]["extra_content"] == {"google": {"thought_signature": "sig_bad"}}
+
+
+def test_duplicate_id_invalid_then_valid_none_args_invoke_does_not_swap_signatures():
+    """Non-streaming invalid raw args preceding a valid None-arg call with the same id and name must keep their own signatures."""
+    import json
+
+    import httpx
+
+    captured: list[dict] = []
+    completion = json.dumps(
+        {
+            "id": "chatcmpl-swap-none",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gemini-2.5-pro",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "dup",
+                                "type": "function",
+                                "function": {"name": "search", "arguments": "{bad"},
+                                "extra_content": {"google": {"thought_signature": "sig_bad"}},
+                            },
+                            {
+                                "id": "dup",
+                                "type": "function",
+                                "function": {"name": "search", "arguments": None},
+                                "extra_content": {"google": {"thought_signature": "sig_none_ok"}},
+                            },
+                        ],
+                    },
+                }
+            ],
+        }
+    )
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(req.content.decode("utf-8")))
+        return httpx.Response(200, headers={"content-type": "application/json"}, content=completion)
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler))
+    try:
+        model = _make_model(http_client=client)
+        msg = _roundtrip_checkpoint(model.invoke([HumanMessage(content="Search")]))
+        model.invoke([HumanMessage(content="Search"), msg, HumanMessage(content="Continue")])
+    finally:
+        client.close()
+
+    out_tcs = captured[1]["messages"][1]["tool_calls"]
+    assert len(out_tcs) == 2
+    assert out_tcs[0]["function"]["arguments"] == "{}"
+    assert out_tcs[0]["extra_content"] == {"google": {"thought_signature": "sig_none_ok"}}
+    assert out_tcs[1]["function"]["arguments"] == "{bad"
+    assert out_tcs[1]["extra_content"] == {"google": {"thought_signature": "sig_bad"}}
+
+
+def test_duplicate_unindexed_calls_followed_by_metadata_only_delta_no_phantom_call():
+    """A trailing indexed metadata-only delta after duplicate unindexed calls must not fabricate a phantom empty-name tool call."""
+    import json
+
+    import httpx
+
+    events = [
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{"id": "a", "type": "function", "function": {"name": "search", "arguments": '{"q": 1}'}}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"id": "a", "type": "function", "function": {"name": "search", "arguments": '{"q": 2}'}}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "a", "extra_content": {"google": {"thought_signature": "sig_ambig"}}}]}}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+    ]
+    sse_body = "".join(f"data: {json.dumps(ev)}\n\n" for ev in events) + "data: [DONE]\n\n"
+
+    def _handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_body)
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler))
+    try:
+        model = _make_model(http_client=client)
+        agg = None
+        for chunk in model.stream([HumanMessage(content="Search")]):
+            agg = chunk if agg is None else agg + chunk
+    finally:
+        client.close()
+
+    assert agg is not None
+    assert [(tc["name"], tc["args"], tc["id"]) for tc in agg.tool_calls] == [
+        ("search", {"q": 1}, "a"),
+        ("search", {"q": 2}, "a"),
+    ]
+
+
+def test_sync_tool_signature_metadata_does_not_steal_dropped_original_call():
+    """An unmatched retained tool call must not steal the id or signature reserved for a dropped original call."""
+    orig = AIMessage(
+        content="",
+        tool_calls=[
+            {"id": "call_dropped", "name": "search", "args": {"q": "old"}, "type": "tool_call"},
+            {"id": "call_kept", "name": "search", "args": {"q": "keep"}, "type": "tool_call"},
+        ],
+        additional_kwargs={
+            "__deerflow_openai_tool_signatures__": [
+                {"slot": 0, "id": "call_dropped", "name": "search", "args": '{"q": "old"}', "extra_content": {"google": {"thought_signature": "sig_dropped"}}},
+                {"slot": 1, "id": "call_kept", "name": "search", "args": '{"q": "keep"}', "extra_content": {"google": {"thought_signature": "sig_kept"}}},
+            ]
+        },
+    )
+    cloned = clone_ai_message_with_tool_calls(
+        orig,
+        [
+            {"id": None, "name": "search", "args": {"q": "new"}, "type": "tool_call"},
+            orig.tool_calls[1],
+        ],
+    )
+    synced = cloned.additional_kwargs["__deerflow_openai_tool_signatures__"]
+    assert "extra_content" not in synced[0]
+    assert synced[0].get("id") != "call_dropped"
+    assert synced[1]["id"] == "call_kept"
+    assert synced[1]["extra_content"] == {"google": {"thought_signature": "sig_kept"}}
